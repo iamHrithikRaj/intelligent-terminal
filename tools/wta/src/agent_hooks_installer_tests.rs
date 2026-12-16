@@ -39,7 +39,7 @@ fn bundle_find_loose_dir_picks_first_match() {
     assert!(bundle::find_loose_dir(CliKind::Copilot, &roots).is_none());
 }
 
-// ---- WindowsApps staging workaround (Claude) ------------------------
+// ---- WindowsApps staging --------------------------------------------
 
 /// `is_under_windows_apps` should be true for the MSIX install layout
 /// regardless of slash direction or letter case, and false for normal
@@ -1120,7 +1120,7 @@ fn legacy_staging_dirs_includes_active_staging_for_staging_clis() {
         return;
     };
 
-    for cli in [CliKind::Claude, CliKind::Codex] {
+    for cli in [CliKind::Claude, CliKind::Codex, CliKind::Copilot] {
         let expected = root.join(STAGING_SUBDIR).join(cli.dir_name());
         let dirs = legacy_staging_dirs(cli);
         assert!(
@@ -1132,10 +1132,10 @@ fn legacy_staging_dirs_includes_active_staging_for_staging_clis() {
         );
     }
 
-    // Copilot, Gemini and OpenCode don't trigger the workaround, so no
+    // Gemini and OpenCode don't trigger the workaround, so no
     // `hook-bundle-staging` entry may appear in their sweep lists at all —
     // neither their own nor another CLI's.
-    for cli in [CliKind::Copilot, CliKind::Gemini, CliKind::OpenCode] {
+    for cli in [CliKind::Gemini, CliKind::OpenCode] {
         let dirs = legacy_staging_dirs(cli);
         assert!(
             dirs.iter()
@@ -5086,8 +5086,100 @@ fn decide_skip_disabled_takes_precedence_over_moved_registration() {
     assert_eq!(a, UpgradeAction::Skip(SkipReason::Disabled));
 }
 
-/// Only Claude and Codex re-stage a WindowsApps bundle, and only when it is
-/// actually under WindowsApps. Everything else registers the bundle itself.
+#[test]
+fn packaged_copilot_repairs_a_live_registration_even_at_the_bundled_version() {
+    let home = unique_dir("copilot-packaged");
+    let bundle = home.join("WindowsApps").join("Terminal").join("copilot");
+    let plugin = bundle.join(PLUGIN_NAME);
+    fs::create_dir_all(&plugin).unwrap();
+    fs::write(plugin.join("plugin.json"), COPILOT_PLUGIN_JSON).unwrap();
+    let config = home.join(".copilot");
+    fs::create_dir_all(&config).unwrap();
+    write_copilot_settings(&config, &bundle, Some(true));
+
+    let cli = CliKind::Copilot;
+    let expected = expected_registration_dir(cli, &bundle);
+    let mut live = read_live_copilot(&home).unwrap();
+    let version = live.version.unwrap().to_string();
+    let status = CliStatus {
+        marketplace_path: Some(bundle.display().to_string()),
+        installed_version: Some(version.clone()),
+        bundle_version: Some(version),
+        ..installed_status(cli.name())
+    };
+    assert_eq!(
+        decide_install_action(cli, &status, Some(&expected)),
+        InstallAction::Upgrade
+    );
+    let decide =
+        |info: &InstalledInfo| decide_upgrade(cli, info.version, Some(info), Some(&expected));
+    assert_eq!(decide(&live), UpgradeAction::UpdatePlugin);
+    live.enabled = false;
+    assert_eq!(decide(&live), UpgradeAction::Skip(SkipReason::Disabled));
+}
+
+#[test]
+fn packaged_copilot_stages_before_repointing_and_refreshes_on_upgrade() {
+    let home = unique_dir("copilot-stage");
+    let source = home.join("WindowsApps").join("Terminal").join("copilot");
+    let cache = home.join("cache");
+    let config = home.join(".copilot");
+    let settings = config.join("settings.json");
+    fs::create_dir_all(&config).unwrap();
+    write_copilot_settings(&config, &source, Some(true));
+    let plugin = source.join(PLUGIN_NAME);
+    fs::create_dir_all(plugin.join("hooks")).unwrap();
+    fs::create_dir_all(source.join(".github/plugin")).unwrap();
+    fs::write(
+        source.join(".github/plugin/marketplace.json"),
+        COPILOT_MARKETPLACE_JSON,
+    )
+    .unwrap();
+    fs::write(plugin.join("plugin.json"), COPILOT_PLUGIN_JSON).unwrap();
+    fs::write(plugin.join("hooks/hooks.json"), COPILOT_HOOKS_JSON).unwrap();
+
+    let prepare = || prepare_copilot_marketplace(&source, &settings, Some(&cache));
+    let staged = prepare().unwrap();
+    assert!(staged.starts_with(&cache));
+    assert_eq!(
+        read_live_copilot(&home).unwrap().registered_source.as_ref(),
+        Some(&staged)
+    );
+    assert!(fs::read_to_string(&settings)
+        .unwrap()
+        .starts_with("// User settings"));
+    assert_eq!(
+        fs::read_to_string(staged.join(PLUGIN_NAME).join("hooks/hooks.json")).unwrap(),
+        COPILOT_HOOKS_JSON
+    );
+    assert_eq!(prepare().unwrap(), staged);
+
+    // A failed copy of the next release must leave the working version live.
+    fs::write(plugin.join("plugin.json"), r#"{"version":"1.2.3"}"#).unwrap();
+    fs::remove_file(plugin.join("hooks/hooks.json")).unwrap();
+    assert!(prepare().is_err());
+    let live = read_live_copilot(&home).unwrap();
+    assert_eq!(live.registered_source.as_ref(), Some(&staged));
+    let next = copilot_registration_dir(&source, Some(&cache)).unwrap();
+    assert!(!next.exists());
+    assert_eq!(
+        decide_upgrade(
+            CliKind::Copilot,
+            Some("1.2.3".parse().unwrap()),
+            Some(&live),
+            Some(&next)
+        ),
+        UpgradeAction::UpdatePlugin
+    );
+    fs::write(plugin.join("hooks/hooks.json"), COPILOT_HOOKS_JSON).unwrap();
+    assert_eq!(prepare().unwrap(), next);
+    assert_eq!(
+        read_live_copilot(&home).unwrap().version,
+        Some("1.2.3".parse().unwrap())
+    );
+}
+
+/// Development trees should always be registered in place.
 #[test]
 fn expected_registration_dir_is_the_bundle_outside_windows_apps() {
     let bundle = unique_dir("expected-dir-plain");

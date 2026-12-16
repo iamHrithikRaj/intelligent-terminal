@@ -1118,10 +1118,7 @@ fn install_for_claude(home: &Path) -> InstallOutcome {
     // `realpathSync` + recursive `scandir` chain that fails with
     // `EPERM: operation not permitted, scandir '...'` against MSIX
     // package subtrees under `C:\Program Files\WindowsApps\<pkg>\...`,
-    // even though normal users have `Read & Execute` on those paths
-    // and other tools (`copilot plugin install`, `gemini extensions
-    // install`) — which use a hand-rolled per-entry copy loop — work
-    // fine from the same source.
+    // even when normal users can read and copy the individual files.
     //
     // To sidestep the issue: when the resolved bundle source lives
     // under `\WindowsApps\` (i.e. we're running from a packaged
@@ -1331,6 +1328,60 @@ fn maybe_stage_bundle_for_codex(source: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Copilot reads a directory marketplace live. It can report a successful
+/// install from WindowsApps but fail to read plugin.json on session startup.
+/// Include the hook version so a new bundle is a moved registration, not an
+/// apparently current live install. Planning must not create the directory.
+fn copilot_registration_dir(source: &Path, cache: Option<&Path>) -> std::io::Result<PathBuf> {
+    if !is_under_windows_apps(source) {
+        return Ok(source.to_path_buf());
+    }
+    let root = cache.ok_or_else(|| std::io::Error::other("hook cache directory unavailable"))?;
+    let manifest = bundle_manifest_path(CliKind::Copilot, source);
+    let version = read_version_field(&manifest).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("cannot read hook version from {}", manifest.display()),
+        )
+    })?;
+    Ok(root
+        .join(STAGING_SUBDIR)
+        .join(CliKind::Copilot.dir_name())
+        .join(version.to_string()))
+}
+
+fn prepare_copilot_marketplace(
+    source: &Path,
+    settings: &Path,
+    cache: Option<&Path>,
+) -> std::io::Result<PathBuf> {
+    let dir = copilot_registration_dir(source, cache)?;
+    if dir != source && !copilot_bundle_complete(&dir) {
+        // Never point a live registration at a partially copied bundle.
+        // Hook mutations are serialized by the installer mutex.
+        let pending = dir.with_file_name("pending");
+        restage_bundle_dir(source, &pending)?;
+        if !copilot_bundle_complete(&pending) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "incomplete staged Copilot hook bundle",
+            ));
+        }
+        if dir.try_exists()? {
+            fs::remove_dir_all(&dir)?;
+        }
+        fs::rename(&pending, &dir)?;
+    }
+    cleanup_stale_copilot_marketplace(settings, &dir)?;
+    Ok(dir)
+}
+
+fn copilot_bundle_complete(dir: &Path) -> bool {
+    staged_bundle_is_usable(CliKind::Copilot, dir)
+        && dir.join(".github/plugin/marketplace.json").is_file()
+        && dir.join(PLUGIN_NAME).join("hooks/hooks.json").is_file()
+}
+
 /// Install hooks for Copilot CLI by spawning `copilot plugin install`.
 fn install_for_copilot(home: &Path) -> InstallOutcome {
     if !cli_binary_on_path(CliKind::Copilot) {
@@ -1360,23 +1411,18 @@ fn install_for_copilot(home: &Path) -> InstallOutcome {
         }
     };
 
-    // Cleanup (issue #21): pre-staging-refactor wta builds, moved/deleted
-    // worktrees, renamed dev clones, or stale `WTA_HOOKS_BUNDLE_DIR` values
-    // can all leave an `extraKnownMarketplaces["wt-local"]` entry whose
-    // `source.path` no longer matches the bundle we resolved this run.
-    // `copilot plugin marketplace add` is silently a no-op when the entry
-    // already exists, so without this cleanup the stale path persists
-    // forever and the new bundle never registers. Rewrite the path field
-    // in place; Copilot's loader uses whatever string lives there.
-    let settings_path = copilot_dir.join("settings.json");
-    if let Err(e) = cleanup_stale_copilot_marketplace(&settings_path, &bundle_dir) {
-        tracing::warn!(
-            target: "copilot_hooks",
-            err = %e,
-            path = %settings_path.display(),
-            "failed to clean up stale wt-local marketplace entry; non-fatal",
-        );
-    }
+    // `marketplace add` alone does not repoint an existing wt-local entry.
+    let bundle_dir = match prepare_copilot_marketplace(
+        &bundle_dir,
+        &copilot_dir.join("settings.json"),
+        crate::runtime_paths::intelligent_terminal_local_root().as_deref(),
+    ) {
+        Ok(dir) => dir,
+        Err(e) => {
+            tracing::warn!(target: "copilot_hooks", err = %e, "failed to prepare Copilot marketplace");
+            return InstallOutcome::Failed(format!("failed to prepare Copilot marketplace: {e}"));
+        }
+    };
 
     let bundle_path = bundle_dir.to_string_lossy().into_owned();
     // copilot plugin marketplace add exits 1 with stderr "Marketplace
@@ -3034,12 +3080,8 @@ fn gemini_extension_dir(home: &Path) -> PathBuf {
 ///     short-lived first commit of #20 before the embedded fallback
 ///     was removed entirely.
 ///
-/// One entry is *active*: Claude's MSIX WindowsApps-workaround staging
-/// at `<localappdata>\IntelligentTerminal\hook-bundle-staging\claude\`
-/// (see [`maybe_stage_bundle_for_claude`]). Current wta builds rewrite
-/// it on every startup when running from a packaged install. Uninstall
-/// sweeps it so a clean uninstall doesn't leave the materialized copy
-/// behind.
+/// Uninstall also sweeps active WindowsApps staging, including all versions
+/// of the live Copilot marketplace.
 fn legacy_staging_dirs(cli: CliKind) -> Vec<PathBuf> {
     // Staging copies are transient cache → the `LocalCache\Local` root.
     let Some(root) = crate::runtime_paths::intelligent_terminal_local_root() else {
@@ -3059,10 +3101,10 @@ fn legacy_staging_dirs(cli: CliKind) -> Vec<PathBuf> {
     }
     // #20-first-commit-style embedded-fallback materialization.
     dirs.push(root.join("hook-bundle-fallback").join(cli.dir_name()));
-    // Active WindowsApps-workaround staging (Claude and Codex only —
-    // Copilot and Gemini don't trip the `cpSync` EPERM that motivated this).
-    if matches!(cli, CliKind::Claude | CliKind::Codex) {
+    if matches!(cli, CliKind::Claude | CliKind::Codex | CliKind::Copilot) {
         dirs.push(root.join(STAGING_SUBDIR).join(cli.dir_name()));
+    }
+    if matches!(cli, CliKind::Claude | CliKind::Codex) {
         // Pre-#124 staging lived under the `LocalState` root, before staging
         // was reclassified as cache. Codex kept writing there until the root
         // fix, so an install predating it leaves a copy behind that the cache
@@ -3642,7 +3684,13 @@ fn cleanup_stale_copilot_marketplace(
         Err(e) => return Err(e),
     };
 
-    let mut settings: Value = match serde_json::from_str(&text) {
+    // Older Copilot profiles have a leading JSONC banner. Preserve it when
+    // repointing their existing live marketplace.
+    let mut json = text.as_str();
+    while let Some(comment) = json.trim_start().strip_prefix("//") {
+        json = comment.split_once('\n').map_or("", |(_, rest)| rest);
+    }
+    let mut settings: Value = match serde_json::from_str(json) {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(
@@ -3699,7 +3747,8 @@ fn cleanup_stale_copilot_marketplace(
 
     let serialized = serde_json::to_string_pretty(&settings)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    fs::write(settings_path, serialized)?;
+    let banner = &text[..text.len() - json.len()];
+    fs::write(settings_path, format!("{banner}{serialized}"))?;
     tracing::info!(
         target: "copilot_hooks",
         path = %settings_path.display(),
@@ -4532,20 +4581,31 @@ fn decide_upgrade(
 
 /// The directory a CLI's `wt-local` registration is expected to name.
 ///
-/// Usually the resolved bundle itself. Claude and Codex re-stage a bundle
+/// Copilot expects the versioned cache path even before the first repair.
+/// Claude and Codex re-stage a bundle
 /// that lives under WindowsApps before handing it to the CLI
 /// (`maybe_stage_bundle_for_claude` / `maybe_stage_bundle_for_codex`), so a
 /// packaged install is legitimately registered against the staging copy.
 /// Comparing those against the bundle alone would read every packaged
 /// registration as moved and reinstall on each upgrade check.
 ///
-/// Staging is best-effort at install time and falls back to the original
+/// For Claude and Codex staging is best-effort and falls back to the original
 /// path, so the bundle itself stays acceptable: callers use
 /// [`path_under_dir`], and a registration naming the bundle is rejected only
 /// when staging actually produced a usable copy — see
 /// [`staged_bundle_is_usable`], which is what keeps a failed staging attempt
 /// from making a correct registration look moved.
 fn expected_registration_dir(cli: CliKind, bundle_dir: &Path) -> PathBuf {
+    if cli == CliKind::Copilot {
+        return copilot_registration_dir(
+            bundle_dir,
+            crate::runtime_paths::intelligent_terminal_local_root().as_deref(),
+        )
+        .unwrap_or_else(|e| {
+            tracing::warn!(target: "copilot_hooks", err = %e, "cannot determine Copilot staging path");
+            bundle_dir.to_path_buf()
+        });
+    }
     if !matches!(cli, CliKind::Claude | CliKind::Codex) || !is_under_windows_apps(bundle_dir) {
         return bundle_dir.to_path_buf();
     }
@@ -4837,13 +4897,13 @@ fn upgrade_copilot(home: &Path) -> bool {
         tracing::warn!(target: "copilot_hooks", "bundle unresolvable; cannot upgrade");
         return false;
     };
-    let settings_path = home.join(".copilot").join("settings.json");
-    if let Err(e) = cleanup_stale_copilot_marketplace(&settings_path, &bundle_dir) {
-        tracing::warn!(
-            target: "copilot_hooks",
-            err = %e,
-            "cleanup_stale_copilot_marketplace failed; continuing",
-        );
+    if let Err(e) = prepare_copilot_marketplace(
+        &bundle_dir,
+        &home.join(".copilot").join("settings.json"),
+        crate::runtime_paths::intelligent_terminal_local_root().as_deref(),
+    ) {
+        tracing::warn!(target: "copilot_hooks", err = %e, "failed to prepare Copilot marketplace");
+        return false;
     }
     let plugin_ref = format!("{}@{}", PLUGIN_NAME, MARKETPLACE_NAME);
     match run_plugin_cli(
